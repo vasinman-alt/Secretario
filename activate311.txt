@@ -1,0 +1,4 @@
+# Замените путь на тот, куда реально установился Python 3.11
+C:\Users\svasi\AppData\Local\Programs\Python\Python311\python.exe -m venv .venv311
+.\.venv311\Scripts\Activate.ps1
+python --version   # должно показать 3.11.x

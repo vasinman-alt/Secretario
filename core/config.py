@@ -1,219 +1,316 @@
-"""Единая точка конфигурации приложения Secretario."""
 from __future__ import annotations
 
+import copy
 import json
 import logging
-import os
-from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from typing import Any, Dict
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_CONFIG_NAME = "config.json"
+
+DEFAULT_CONFIG: Dict[str, Any] = {
+    "app": {
+        "name": "Secretario",
+        "version": "2.1.0",
+        "language": "ru",
+    },
+    "paths": {
+        "models_dir": "models",
+        "output_dir": "output",
+        "logs_dir": "logs",
+        "enrollment_dir": "enrollment",
+        "cache_dir": ".cache",
+    },
+    "audio": {
+        "sample_rate": 16000,
+        "mono": True,
+        "supported_extensions": [
+            ".wav",
+            ".mp3",
+            ".m4a",
+            ".aac",
+            ".amr",
+            ".ogg",
+            ".flac",
+        ],
+    },
+    "asr": {
+        "backend": "gigaam",
+        "model": "gigaam",
+        "model_path": None,
+        "device": "cpu",
+        "download_root": "models/asr",
+        "language": "ru",
+        "fp16_encoder": False,
+        "use_flash": False,
+    },
+    "llm": {
+        "model_path": "models/llm/model.gguf",
+        "n_ctx": 8192,
+        "n_threads": 4,
+        "n_gpu_layers": 0,
+        "temperature": 0.1,
+        "top_p": 0.95,
+        "repeat_penalty": 1.1,
+        "max_tokens": 2048,
+        "prompt_dir": "core/llm/prompts",
+        "system_prompt_path": None,
+        "user_prompt_path": None,
+        "system_prompt": "",
+        "user_template": "",
+        "analysis_timeout_sec": 600,
+    },
+    "vad": {
+        "backend": "silero",
+        "threshold": 0.5,
+        "min_silence_duration_ms": 300,
+        "speech_pad_ms": 100,
+        "min_speech_duration_ms": 250,
+        "window_size_samples": 512,
+    },
+    "speaker_id": {
+        "backend": "ecapa",
+        "threshold": 0.5,
+        "unknown_label": "Неопределённо",
+        "enrollment_dir": "enrollment",
+        "max_enrollment_seconds": 30,
+    },
+    "analysis": {
+        "extract_contacts": True,
+        "extract_dates": True,
+        "extract_amounts": True,
+        "extract_reminders": True,
+        "terms_path": "terms.json",
+    },
+    "ui": {
+        "width": 1280,
+        "height": 720,
+        "min_width": 1024,
+        "min_height": 700,
+        "theme": "system",
+    },
+}
 
 
-# ----------------------------------------------------------------------
-# VAD (Silero)
-# ----------------------------------------------------------------------
-@dataclass
-class VADSettings:
-    backend: str = "silero"
-    threshold: float = 0.5
-    min_speech_duration_ms: int = 250
-    min_silence_duration_ms: int = 100
-    speech_pad_ms: int = 100
-    window_size_samples: int = 512
-    sample_rate: int = 16000
+_BAD_KEYS = {
+    "quantization_recommendation",
+    "use_flash_attention",
+}
 
 
-# ----------------------------------------------------------------------
-# Speaker identification (ECAPA-TDNN)
-# ----------------------------------------------------------------------
-@dataclass
-class SpeakerIdSettings:
-    backend: str = "ecapa"
-    model_source: str = "speechbrain/spkrec-ecapa-voxceleb"
-    embedding_dim: int = 192
-    match_threshold: float = 0.65        # >= match_threshold -> "Оператор"
-    uncertain_threshold: float = 0.50     # < uncertain_threshold -> "Собеседник"
-                                           # иначе -> "Неопределённо"
-    min_segment_duration_s: float = 1.5   # короче -> "Неопределённо" (правило v2.1)
-    enrollment_required: bool = True
+def _deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
+    result = copy.deepcopy(base)
+
+    for key, value in (override or {}).items():
+        if isinstance(value, dict) and isinstance(result.get(key), dict):
+            result[key] = _deep_merge(result[key], value)
+        else:
+            result[key] = copy.deepcopy(value)
+
+    return result
 
 
-# ----------------------------------------------------------------------
-# Enrollment (голосовой профиль владельца)
-# ----------------------------------------------------------------------
-@dataclass
-class EnrollmentSettings:
-    enrollment_dir: str = "enrollment"
-    default_profile: str = "default_user"
-    sample_rate: int = 16000
-    min_duration_s: float = 10.0          # минимум для надёжного эталона
-    recommend_duration_s: float = 30.0
+class ConfigView:
+    """
+    Universal config object with attribute and dict-like access.
+
+    Examples:
+        config.llm.model_path
+        config["llm"]["model_path"]
+        config.get("llm").get("model_path")
+    """
+
+    __slots__ = ("_data",)
+
+    def __init__(self, data: Dict[str, Any] | None = None):
+        object.__setattr__(self, "_data", dict(data or {}))
+
+    def __getattr__(self, item: str) -> Any:
+        if item.startswith("__") and item.endswith("__"):
+            raise AttributeError(item)
+
+        data = object.__getattribute__(self, "_data")
+
+        if item in data:
+            return _wrap(data[item])
+
+        return None
+
+    def __setattr__(self, key: str, value: Any) -> None:
+        if key == "_data":
+            object.__setattr__(self, key, value)
+        else:
+            self._data[key] = value
+
+    def __getitem__(self, key: str) -> Any:
+        if key in self._data:
+            return _wrap(self._data[key])
+        raise KeyError(key)
+
+    def __contains__(self, key: str) -> bool:
+        return key in self._data
+
+    def __iter__(self):
+        return iter(self._data)
+
+    def __len__(self) -> int:
+        return len(self._data)
+
+    def __repr__(self) -> str:
+        return f"{self.__class__.__name__}({self._data!r})"
+
+    def get(self, key: str, default: Any = None) -> Any:
+        if key in self._data:
+            return _wrap(self._data[key])
+        return _wrap(default)
+
+    def keys(self):
+        return self._data.keys()
+
+    def values(self):
+        return [_wrap(value) for value in self._data.values()]
+
+    def items(self):
+        return [(key, _wrap(value)) for key, value in self._data.items()]
+
+    def to_dict(self) -> Dict[str, Any]:
+        return copy.deepcopy(self._data)
 
 
-# ----------------------------------------------------------------------
-# ASR (GigaAM-v3-e2e-ctc)
-# ----------------------------------------------------------------------
-@dataclass
-class ASRSettings:
-    backend: str = "gigaam"
-    model_name: str = "v3_e2e_ctc"        # альтернативы: v3_e2e_rnnt
-    device: str = "cpu"
-    sample_rate: int = 16000
-    word_timestamps: bool = True
-    punctuation: bool = True
-    normalization: bool = True
-    decode_temperature: float = 1.0
-    max_segment_duration_s: float = 25.0  # лимит GigaAM .transcribe() на один вызов
+def _wrap(value: Any) -> Any:
+    if isinstance(value, dict):
+        return ConfigView(value)
+
+    if isinstance(value, list):
+        return [_wrap(item) for item in value]
+
+    return value
 
 
-# ----------------------------------------------------------------------
-# LLM (Qwen3 via llama-cpp)
-# ----------------------------------------------------------------------
-@dataclass
-class LLMSettings:
-    backend: str = "qwen3-4b"
-    model_path: str = "models/llm/qwen3-4b-instruct-q4_k_m.gguf"
-    n_ctx: int = 8192
-    n_threads: int = 4
-    max_tokens: int = 1500
-    temperature: float = 0.3
-    top_p: float = 0.9
-    repeat_penalty: float = 1.1
-    auto_unload_after: bool = True        # выгружать LLM из RAM после использования
+class Config(ConfigView):
+    """
+    Drop-in resilient config class.
 
+    - ignores unknown keys;
+    - merges user config with defaults;
+    - supports attribute and dict access;
+    - does not crash on old config.json fields.
+    """
 
-# ----------------------------------------------------------------------
-# Структурированный анализ разговора
-# ----------------------------------------------------------------------
-@dataclass
-class AnalysisSettings:
-    extract_summary: bool = True
-    extract_action_items: bool = True
-    extract_contacts: bool = True
-    extract_dates: bool = True
-    extract_amounts: bool = True
-    extract_reminders: bool = True
-
-
-# ----------------------------------------------------------------------
-# Поведение пайплайна
-# ----------------------------------------------------------------------
-@dataclass
-class PipelineSettings:
-    keep_intermediate_audio: bool = False
-    save_debug_segments: bool = False
-    uncertain_segments_to_llm: bool = True   # правило v2.1
-
-
-# ----------------------------------------------------------------------
-# Главный конфиг
-# ----------------------------------------------------------------------
-@dataclass
-class AppConfig:
-    models_dir: str = "models"
-    output_dir: str = "output"
-    logs_dir: str = "logs"
-    enrollment_dir: str = "enrollment"
-
-    # Промпты для LLM
-    system_prompt_file: str = "core/llm/prompts/conversation_analysis.txt"
-    stitching_prompt_file: str = "core/llm/prompts/stitching.txt"
-    user_prompt_file: str = "core/llm/prompts/user_template.txt"
-
-    # Идентификация владельца
-    self_user_name: str = "Оператор"
-    other_user_name: str = "Собеседник"
-
-    vad: VADSettings = field(default_factory=VADSettings)
-    speaker_id: SpeakerIdSettings = field(default_factory=SpeakerIdSettings)
-    enrollment: EnrollmentSettings = field(default_factory=EnrollmentSettings)
-    asr: ASRSettings = field(default_factory=ASRSettings)
-    llm: LLMSettings = field(default_factory=LLMSettings)
-    analysis: AnalysisSettings = field(default_factory=AnalysisSettings)
-    pipeline: PipelineSettings = field(default_factory=PipelineSettings)
-
-    # Удалённые поля — заглушки для обратной совместимости
-    hf_token_env: str = ""               # больше не используется
-    whisper: dict = field(default_factory=dict)   # для безопасной сериализации
-
-    # ------------------------------------------------------------------
-    # Сериализация
-    # ------------------------------------------------------------------
-    def to_dict(self) -> dict:
-        return asdict(self)
+    def __init__(self, data: Dict[str, Any] | None = None):
+        merged = _deep_merge(DEFAULT_CONFIG, data or {})
+        super().__init__(merged)
 
     @classmethod
-    def from_dict(cls, data: dict) -> "AppConfig":
-        return cls(
-            models_dir=data.get("models_dir", "models"),
-            output_dir=data.get("output_dir", "output"),
-            logs_dir=data.get("logs_dir", "logs"),
-            enrollment_dir=data.get("enrollment_dir", "enrollment"),
-            system_prompt_file=data.get(
-                "system_prompt_file",
-                "core/llm/prompts/conversation_analysis.txt",
-            ),
-            stitching_prompt_file=data.get(
-                "stitching_prompt_file",
-                "core/llm/prompts/stitching.txt",
-            ),
-            user_prompt_file=data.get(
-                "user_prompt_file",
-                "core/llm/prompts/user_template.txt",
-            ),
-            self_user_name=data.get("self_user_name", "Оператор"),
-            other_user_name=data.get("other_user_name", "Собеседник"),
-            vad=VADSettings(**(data.get("vad") or {})),
-            speaker_id=SpeakerIdSettings(**(data.get("speaker_id") or {})),
-            enrollment=EnrollmentSettings(**(data.get("enrollment") or {})),
-            asr=ASRSettings(**(data.get("asr") or {})),
-            llm=LLMSettings(**(data.get("llm") or {})),
-            analysis=AnalysisSettings(**(data.get("analysis") or {})),
-            pipeline=PipelineSettings(**(data.get("pipeline") or {})),
-        )
+    def from_dict(cls, data: Dict[str, Any] | None) -> "Config":
+        if isinstance(data, ConfigView):
+            data = data.to_dict()
 
-    def save(self, path: Path | str = DEFAULT_CONFIG_NAME) -> None:
-        Path(path).write_text(
+        if not isinstance(data, dict):
+            data = {}
+
+        return cls(data)
+
+    def save(self, path: str | Path = "config.json") -> None:
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
             json.dumps(self.to_dict(), ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
-        logger.info("Config saved to %s", path)
 
-    @classmethod
-    def load(cls, path: Path | str = DEFAULT_CONFIG_NAME) -> "AppConfig":
-        p = Path(path)
-        if not p.exists():
-            logger.info("Config %s not found, using defaults", path)
-            return cls()
-        try:
-            data = json.loads(p.read_text(encoding="utf-8"))
-        except Exception as e:
-            logger.warning(
-                "Failed to read config %s: %s. Using defaults.", path, e
-            )
-            return cls()
-        return cls.from_dict(data)
 
-    # ------------------------------------------------------------------
-    # Удобные свойства
-    # ------------------------------------------------------------------
-    @property
-    def vad_model_path(self) -> Path:
-        return Path(self.models_dir) / "vad"
+def _prompt_path_exists(value: str) -> bool:
+    if not value:
+        return False
 
-    @property
-    def speaker_id_model_path(self) -> Path:
-        return Path(self.models_dir) / "speaker_id"
+    path = Path(value).expanduser()
 
-    @property
-    def asr_model_path(self) -> Path:
-        return Path(self.models_dir) / "asr"
+    candidates = [
+        path,
+        Path(value),
+        Path("core") / value,
+        Path(__file__).resolve().parent / value,
+        Path("core") / "llm" / "prompts" / path.name,
+        Path(__file__).resolve().parent / "llm" / "prompts" / path.name,
+    ]
 
-    @property
-    def llm_model_path(self) -> Path:
-        return Path(self.models_dir) / "llm" / Path(self.llm.model_path).name \
-            if not Path(self.llm.model_path).is_absolute() \
-            else Path(self.llm.model_path)
+    return any(candidate.exists() for candidate in candidates)
+
+
+def _remove_bad_keys(data: Any) -> None:
+    if isinstance(data, dict):
+        for key in list(data.keys()):
+            if key in _BAD_KEYS:
+                data.pop(key, None)
+            else:
+                _remove_bad_keys(data[key])
+
+    elif isinstance(data, list):
+        for item in data:
+            _remove_bad_keys(item)
+
+
+def _remove_missing_prompt_paths(data: Any) -> None:
+    if isinstance(data, dict):
+        for key, value in list(data.items()):
+            if (
+                isinstance(value, str)
+                and value.lower().endswith((".txt", ".md"))
+                and "prompt" in key.lower()
+            ):
+                if not _prompt_path_exists(value):
+                    data.pop(key, None)
+            else:
+                _remove_missing_prompt_paths(value)
+
+    elif isinstance(data, list):
+        for item in data:
+            _remove_missing_prompt_paths(item)
+
+
+def _sanitize_raw_config(raw: Any) -> Dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {}
+
+    _remove_bad_keys(raw)
+    return raw
+
+
+def load_config_safe(path: str | Path | None = "config.json") -> Config:
+    """
+    Load config safely.
+
+    - missing file -> defaults
+    - broken JSON -> defaults
+    - old/unknown keys -> ignored
+    - missing prompt files -> removed from config
+    """
+    if path is None:
+        return Config.from_dict({})
+
+    path = Path(path)
+    raw: Dict[str, Any] = {}
+
+    try:
+        if path.exists():
+            raw = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        logger.exception("Не удалось прочитать %s, использую конфиг по умолчанию", path)
+        raw = {}
+
+    if not isinstance(raw, dict):
+        raw = {}
+
+    raw = _sanitize_raw_config(raw)
+
+    try:
+        config = Config.from_dict(raw)
+    except Exception:
+        logger.exception("Ошибка загрузки конфига, использую конфиг по умолчанию")
+        config = Config.from_dict({})
+
+    _remove_missing_prompt_paths(config._data)
+
+    return config
