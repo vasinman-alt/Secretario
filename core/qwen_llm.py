@@ -12,6 +12,16 @@ logger = logging.getLogger(__name__)
 
 ROOT = Path(__file__).resolve().parent.parent
 
+_THINK_OPEN = "<" + "think" + ">"
+_THINK_CLOSE = "<" + "/think" + ">"
+_THINK_RE = re.compile(
+    re.escape(_THINK_OPEN) + r".*?" + re.escape(_THINK_CLOSE),
+    re.IGNORECASE | re.DOTALL,
+)
+_IM_START_RE = re.compile(
+    r"<\|im_start\|>.*?<\|im_end\|>",
+    re.IGNORECASE | re.DOTALL,
+)
 
 DEFAULT_SYSTEM_PROMPT = (
     "Ты — ассистент для анализа телефонных разговоров. "
@@ -67,31 +77,17 @@ class LLMResult:
 def _get(obj: Any, key: str, default: Any = None) -> Any:
     if obj is None:
         return default
-
     if isinstance(obj, dict):
         return obj.get(key, default)
-
-    return getattr(obj, key, default)
+    value = getattr(obj, key, default)
+    return default if value is None else value
 
 
 def _strip_think_tags(text: str) -> str:
     if not text:
         return ""
-
-    text = re.sub(
-        r"<think>.*?(</think>|$)",
-        "",
-        text,
-        flags=re.IGNORECASE | re.DOTALL,
-    )
-
-    text = re.sub(
-        r"<\|im_start\|>.*?<\|im_end\|>",
-        "",
-        text,
-        flags=re.IGNORECASE | re.DOTALL,
-    )
-
+    text = _THINK_RE.sub("", text)
+    text = _IM_START_RE.sub("", text)
     return text.strip()
 
 
@@ -114,7 +110,6 @@ def extract_json(text: str) -> Optional[Any]:
 
     if fence:
         candidate = fence.group(1).strip()
-
         try:
             return json.loads(candidate)
         except Exception:
@@ -126,7 +121,6 @@ def extract_json(text: str) -> Optional[Any]:
 
         if start != -1 and end != -1 and end > start:
             candidate = text[start:end + 1]
-
             try:
                 return json.loads(candidate)
             except Exception:
@@ -146,9 +140,7 @@ def _default_threads(requested: Any) -> int:
 
     try:
         import psutil
-
         physical = psutil.cpu_count(logical=False)
-
         if physical and physical > 0:
             return max(1, physical)
     except Exception:
@@ -161,36 +153,40 @@ def _default_threads(requested: Any) -> int:
 def _find_gguf_in_dir(directory: Path) -> Optional[Path]:
     if not directory.is_dir():
         return None
-
     files = sorted(directory.glob("*.gguf"))
-
-    if files:
-        return files[0]
-
-    return None
+    return files[0] if files else None
 
 
 def _append_user_instruction(content: str, instruction: str) -> str:
     content = content.strip()
-
     if content.endswith("/no_think"):
         base = content[: -len("/no_think")].strip()
         return f"{base}\n\n{instruction}\n\n/no_think"
-
     return f"{content}\n\n{instruction}"
+
+
+def _is_cancelled(cancel_token: Any) -> bool:
+    if cancel_token is None:
+        return False
+    check = getattr(cancel_token, "is_cancelled", None)
+    if check is None:
+        check = getattr(cancel_token, "cancelled", None)
+    if callable(check):
+        return bool(check())
+    return bool(check)
 
 
 class QwenLLMService:
     """
     llama.cpp-based LLM service for Qwen-family models.
 
-    Fixes:
-    - uses create_chat_completion(), not Llama.__call__;
-    - passes real system/user chat messages;
-    - supports JSON mode via response_format where available;
-    - strips Qwen thinking tags;
-    - appends /no_think by default;
-    - does not require prompt text inside system prompt.
+    Cancellation:
+    Uses create_completion() with eval_callback, which llama-cpp-python
+    invokes on EVERY token including prompt processing. Returning False
+    aborts generation immediately.
+
+    NOTE: create_chat_completion() does NOT forward eval_callback,
+    so it cannot be used for responsive cancellation.
     """
 
     def __init__(self, config: Any = None):
@@ -199,10 +195,9 @@ class QwenLLMService:
 
         model_path = _get(llm_cfg, "model_path", None) or _get(llm_cfg, "path", None)
 
-        if model_path:
-            self.model_path: Optional[Path] = Path(str(model_path)).expanduser()
-        else:
-            self.model_path = None
+        self.model_path: Optional[Path] = (
+            Path(str(model_path)).expanduser() if model_path else None
+        )
 
         models_dir = Path(_get(paths_cfg, "models_dir", "models") or "models")
         self.models_dir = models_dir
@@ -230,6 +225,7 @@ class QwenLLMService:
         self.user_template = str(_get(llm_cfg, "user_template", "") or "")
 
         self._model = None
+        self._load_error: Optional[str] = None
 
     # ------------------------------------------------------------------
     # Model loading
@@ -251,22 +247,17 @@ class QwenLLMService:
             if path.exists():
                 if path.is_dir():
                     found = _find_gguf_in_dir(path)
-
                     if found:
                         return found
-
                     raise LLMError(f"LLM model directory has no .gguf file: {path}")
-
                 return path
 
             for directory in search_dirs:
                 candidate = directory / path.name
-
                 if candidate.exists():
                     return candidate
 
             root_candidate = ROOT / path
-
             if root_candidate.exists():
                 return root_candidate
 
@@ -274,27 +265,29 @@ class QwenLLMService:
 
         for directory in search_dirs:
             found = _find_gguf_in_dir(directory)
-
             if found:
                 logger.info("Auto-selected LLM model: %s", found)
                 return found
 
-        raise LLMError(
-            "llm.model_path is not set and no .gguf model was found in models/ folders"
-        )
+        raise LLMError("llm.model_path is not set and no .gguf model was found")
 
     def _ensure_model(self):
         if self._model is not None:
             return self._model
 
+        if self._load_error is not None:
+            raise LLMError(f"LLM failed to load earlier: {self._load_error}")
+
         try:
             from llama_cpp import Llama
         except ImportError as exc:
+            self._load_error = str(exc)
             raise LLMError(
                 "llama_cpp is not installed. Install: pip install llama-cpp-python"
             ) from exc
 
         model_path = self._resolve_model_path()
+        logger.info("Loading LLM: %s", model_path)
 
         kwargs: Dict[str, Any] = {
             "model_path": str(model_path),
@@ -313,8 +306,43 @@ class QwenLLMService:
         except TypeError:
             kwargs.pop("chat_format", None)
             self._model = Llama(**kwargs)
+        except Exception as exc:
+            self._load_error = str(exc)
+            raise LLMError(f"Cannot load LLM: {exc}") from exc
 
+        logger.info("LLM loaded: %s", model_path)
         return self._model
+
+    def unload(self) -> None:
+        self._model = None
+        self._load_error = None
+        logger.info("LLM unloaded")
+
+    def list_available_models(self) -> List[Dict[str, Any]]:
+        search_dirs = [
+            self.models_dir / "llm",
+            self.models_dir,
+            Path("models/llm"),
+            Path("models"),
+        ]
+
+        models = []
+        seen = set()
+
+        for directory in search_dirs:
+            if not directory.is_dir():
+                continue
+            for path in sorted(directory.glob("*.gguf")):
+                key = str(path.resolve())
+                if key not in seen:
+                    seen.add(key)
+                    models.append({
+                        "name": path.name,
+                        "path": str(path.resolve()),
+                        "size_mb": round(path.stat().st_size / 1024 / 1024, 1),
+                    })
+
+        return models
 
     # ------------------------------------------------------------------
     # Prompts
@@ -354,7 +382,6 @@ class QwenLLMService:
         if not text:
             text = DEFAULT_SYSTEM_PROMPT
 
-        # Transcript must be in the user message, not in the system prompt.
         text = text.replace(
             "{transcript}",
             "Стенограмма разговора находится в сообщении пользователя.",
@@ -420,21 +447,50 @@ class QwenLLMService:
         messages: List[Dict[str, str]] = []
 
         if system_prompt:
-            messages.append(
-                {
-                    "role": "system",
-                    "content": system_prompt,
-                }
-            )
+            messages.append({"role": "system", "content": system_prompt})
 
-        messages.append(
-            {
-                "role": "user",
-                "content": user_prompt,
-            }
-        )
+        messages.append({"role": "user", "content": user_prompt})
 
         return messages
+
+    def _format_chat_prompt(
+        self,
+        model: Any,
+        messages: List[Dict[str, str]],
+    ) -> str:
+        """
+        Форматирует сообщения в промпт через chat-handler модели.
+        Fallback — ChatML (подходит для Qwen).
+        """
+        handler = getattr(model, "chat_handler", None)
+
+        if handler is not None:
+            formatter = getattr(handler, "format", None)
+
+            if callable(formatter):
+                try:
+                    result = formatter(messages)
+
+                    if isinstance(result, str):
+                        return result
+
+                    if isinstance(result, (list, tuple)):
+                        return "".join(str(part) for part in result)
+                except Exception:
+                    logger.warning(
+                        "chat_handler.format failed, using ChatML fallback"
+                    )
+
+        parts: List[str] = []
+
+        for message in messages:
+            role = str(message.get("role", "user"))
+            content = str(message.get("content", ""))
+            parts.append(f"<|im_start|>{role}\n{content}<|im_end|>\n")
+
+        parts.append("<|im_start|>assistant\n")
+
+        return "".join(parts)
 
     def generate(
         self,
@@ -450,14 +506,20 @@ class QwenLLMService:
         json_mode: bool = False,
         response_format: Optional[Dict[str, Any]] = None,
         ensure_json_instruction: bool = True,
+        cancel_token: Any = None,
     ) -> LLMResult:
+        if _is_cancelled(cancel_token):
+            raise InterruptedError("LLM generation cancelled")
+
         model = self._ensure_model()
+
+        if _is_cancelled(cancel_token):
+            raise InterruptedError("LLM generation cancelled")
 
         if messages is None:
             if user_prompt is None:
                 if system_prompt is None:
                     raise LLMError("user_prompt is required")
-
                 user_prompt = system_prompt
                 system_prompt = None
 
@@ -472,79 +534,138 @@ class QwenLLMService:
                 if "json" not in content.lower():
                     last_message["content"] = _append_user_instruction(
                         content,
-                        "Верни только один валидный JSON-объект без комментариев и пояснений.",
+                        "Верни только один валидный JSON-объект без комментариев.",
                     )
 
-        resolved_max_tokens = int(max_tokens if max_tokens is not None else self.max_tokens)
+        prompt_text = self._format_chat_prompt(model, messages)
+
+        resolved_max_tokens = int(
+            max_tokens if max_tokens is not None else self.max_tokens
+        )
 
         if resolved_max_tokens <= 0:
             resolved_max_tokens = self.max_tokens
 
+        if stop is None:
+            stop = ["<|im_end|>", "<|im_start|>"]
+
         kwargs: Dict[str, Any] = {
-            "messages": messages,
+            "prompt": prompt_text,
             "max_tokens": resolved_max_tokens,
-            "temperature": float(temperature if temperature is not None else self.temperature),
+            "temperature": float(
+                temperature if temperature is not None else self.temperature
+            ),
             "top_p": float(top_p if top_p is not None else self.top_p),
-            "repeat_penalty": float(repeat_penalty if repeat_penalty is not None else self.repeat_penalty),
-            "stream": False,
+            "repeat_penalty": float(
+                repeat_penalty if repeat_penalty is not None else self.repeat_penalty
+            ),
+            "stop": stop,
+            "stream": True,
+            "echo": False,
         }
 
-        if stop:
-            kwargs["stop"] = stop
+        # eval_callback вызывается на КАЖДОМ токене, включая обработку
+        # входного промпта. Возврат False немедленно прерывает генерацию.
+        def _eval_callback(*args: Any) -> bool:
+            return not _is_cancelled(cancel_token)
 
-        if json_mode and response_format is None:
-            response_format = {"type": "json_object"}
+        if cancel_token is not None:
+            kwargs["eval_callback"] = _eval_callback
 
-        if response_format is not None:
-            kwargs["response_format"] = response_format
+        full_text = ""
+        finish_reason = ""
+        prompt_tokens = 0
+        completion_tokens = 0
+        total_tokens = 0
+        raw_usage: Dict[str, Any] = {}
 
         try:
-            raw = model.create_chat_completion(**kwargs)
-        except TypeError:
-            if "response_format" in kwargs:
-                kwargs.pop("response_format", None)
-                raw = model.create_chat_completion(**kwargs)
-            else:
-                raise
+            stream = model.create_completion(**kwargs)
 
-        text = ""
-        finish_reason = ""
+            for chunk in stream:
+                if _is_cancelled(cancel_token):
+                    raise InterruptedError("LLM generation cancelled")
+
+                if not isinstance(chunk, dict):
+                    continue
+
+                choices = chunk.get("choices") or []
+
+                if choices:
+                    choice = choices[0]
+                    piece = choice.get("text", "")
+
+                    if piece:
+                        full_text += piece
+
+                    if choice.get("finish_reason"):
+                        finish_reason = str(choice["finish_reason"])
+
+                usage = chunk.get("usage")
+
+                if usage:
+                    raw_usage = usage
+                    prompt_tokens = int(usage.get("prompt_tokens", 0) or 0)
+                    completion_tokens = int(usage.get("completion_tokens", 0) or 0)
+                    total_tokens = int(usage.get("total_tokens", 0) or 0)
+
+        except InterruptedError:
+            raise
+
+        except ValueError:
+            # llama_cpp бросает ValueError при прерывании через eval_callback
+            if _is_cancelled(cancel_token):
+                raise InterruptedError("LLM generation cancelled")
+            raise
+
+        except TypeError:
+            # Старая версия без eval_callback / stream
+            if _is_cancelled(cancel_token):
+                raise InterruptedError("LLM generation cancelled")
+
+            kwargs.pop("eval_callback", None)
+            kwargs["stream"] = False
+
+            raw = model.create_completion(**kwargs)
+
+            if _is_cancelled(cancel_token):
+                raise InterruptedError("LLM generation cancelled")
+
+            if isinstance(raw, dict):
+                choices = raw.get("choices") or []
+
+                if choices:
+                    choice = choices[0]
+                    full_text = str(choice.get("text", "") or "")
+                    finish_reason = str(choice.get("finish_reason", "") or "")
+
+                usage = raw.get("usage") or {}
+
+                if isinstance(usage, dict):
+                    raw_usage = usage
+                    prompt_tokens = int(usage.get("prompt_tokens", 0) or 0)
+                    completion_tokens = int(usage.get("completion_tokens", 0) or 0)
+                    total_tokens = int(usage.get("total_tokens", 0) or 0)
+
+        if _is_cancelled(cancel_token):
+            raise InterruptedError("LLM generation cancelled")
+
+        text = _strip_think_tags(full_text)
+
         json_data: Optional[Any] = None
 
-        if isinstance(raw, dict):
-            choices = raw.get("choices") or []
-
-            if choices:
-                choice = choices[0]
-                finish_reason = str(choice.get("finish_reason", "") or "")
-
-                message = choice.get("message") or {}
-                content = message.get("content", "")
-
-                if isinstance(content, dict):
-                    json_data = content
-                    text = json.dumps(content, ensure_ascii=False)
-                else:
-                    text = str(content or "")
-            else:
-                text = str(raw.get("content", "") or "")
-
-        text = _strip_think_tags(text)
-
-        if json_data is None and (json_mode or text.strip().startswith(("{", "["))):
+        if json_mode or text.strip().startswith(("{", "[")):
             json_data = extract_json(text)
-
-        usage = raw.get("usage", {}) if isinstance(raw, dict) else {}
 
         return LLMResult(
             text=text.strip(),
             json=json_data,
-            raw=raw if isinstance(raw, dict) else {"raw": raw},
+            raw=raw_usage if raw_usage else None,
             model=str(self.model_path or ""),
             finish_reason=finish_reason,
-            prompt_tokens=int(usage.get("prompt_tokens", 0) or 0),
-            completion_tokens=int(usage.get("completion_tokens", 0) or 0),
-            total_tokens=int(usage.get("total_tokens", 0) or 0),
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=total_tokens,
         )
 
     def generate_text(
@@ -588,11 +709,7 @@ class QwenLLMService:
         user_prompt = self.render_user_prompt(transcript, template=user_template)
 
         if json_mode:
-            return self.generate_json(
-                system_prompt,
-                user_prompt,
-                **kwargs,
-            )
+            return self.generate_json(system_prompt, user_prompt, **kwargs)
 
         result = self.generate(
             system_prompt,
@@ -611,11 +728,7 @@ class QwenLLMService:
     ) -> Any:
         return_result = bool(kwargs.pop("return_result", False))
 
-        result = self.generate(
-            system_prompt,
-            user_prompt,
-            **kwargs,
-        )
+        result = self.generate(system_prompt, user_prompt, **kwargs)
 
         if return_result:
             return result

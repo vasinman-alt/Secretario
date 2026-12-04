@@ -1,130 +1,202 @@
-"""ModelManager — единая точка управления жизненным циклом моделей Secretario."""
 from __future__ import annotations
 
 import contextlib
+import gc
 import logging
-from typing import Optional
-
-from core.config import AppConfig
-from core.prompts import PromptService
-
-# Новые импорты — старые сервисы (Whisper, Diarization, LLM) удалены
-from core.asr.gigaam import GigaAMService
-from core.speaker_id.ecapa import EcapaService
-from core.speaker_id.enrollment import EnrollmentService
-from core.vad.silero import SileroVadService
-from core.llm.qwen_llm import QwenLLMService
+from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
 
 class ModelManager:
     """
-    Ленивая инициализация сервисов + политика 'одна тяжёлая модель в RAM'.
+    Lazy services + memory policy 'one heavy model in RAM'.
 
-    ASR и LLM не должны находиться в памяти одновременно —
-    для этого используется контекстный менеджер `llm_session()`.
+    Key fix: EnrollmentService works with the SAME EcapaService instance
+    that ConversationService uses (via providers), so the enrollment
+    actually reaches speaker identification.
     """
 
-    def __init__(self, config: AppConfig):
+    def __init__(self, config: Any = None):
         self._config = config
-        self._vad: Optional[SileroVadService] = None
-        self._speaker_id: Optional[EcapaService] = None
-        self._enrollment: Optional[EnrollmentService] = None
-        self._asr: Optional[GigaAMService] = None
-        self._llm: Optional[QwenLLMService] = None
-        self._prompts = PromptService(
-            config.system_prompt_file,
-            config.stitching_prompt_file,
-            config.user_prompt_file,
-        )
+
+        self._vad = None
+        self._speaker_id = None
+        self._enrollment = None
+        self._asr = None
+        self._llm = None
+        self._prompts = None
 
     # ------------------------------------------------------------------
-    # Доступ к сервисам (ленивая загрузка)
+    # Services (lazy)
     # ------------------------------------------------------------------
-    def vad(self) -> SileroVadService:
+
+    def vad(self):
         if self._vad is None:
+            from core.vad.silero import SileroVadService
+
             self._vad = SileroVadService(self._config)
+
         return self._vad
 
-    def speaker_id(self) -> EcapaService:
+    def speaker_id(self):
         if self._speaker_id is None:
+            from core.speaker_id.ecapa import EcapaService
+
             self._speaker_id = EcapaService(self._config)
+
         return self._speaker_id
 
-    def enrollment(self) -> EnrollmentService:
+    def enrollment(self):
         if self._enrollment is None:
-            self._enrollment = EnrollmentService(self._config)
+            from core.speaker_id.enrollment import EnrollmentService
+
+            self._enrollment = EnrollmentService(
+                self._config,
+                ecapa_provider=self.speaker_id,
+                vad_provider=self.vad,
+            )
+
         return self._enrollment
 
-    def asr(self) -> GigaAMService:
+    def asr(self):
         if self._asr is None:
+            from core.asr.gigaam import GigaAMService
+
             self._asr = GigaAMService(self._config)
+
         return self._asr
 
-    def llm(self) -> QwenLLMService:
+    def llm(self):
         if self._llm is None:
-            self._llm = QwenLLMService(self._config, self._prompts)
+            from core.llm.qwen_llm import QwenLLMService
+
+            self._llm = QwenLLMService(self._config)
+
         return self._llm
 
-    def prompts(self) -> PromptService:
+    def prompts(self):
+        if self._prompts is None:
+            try:
+                from core.prompts import PromptService
+
+                self._prompts = PromptService(
+                    self._config.system_prompt_file,
+                    self._config.stitching_prompt_file,
+                    self._config.user_prompt_file,
+                )
+            except Exception:
+                logger.exception("PromptService unavailable")
+                self._prompts = None
+
         return self._prompts
 
     # ------------------------------------------------------------------
-    # Контекстный менеджер: гарантирует, что ASR выгружен, пока работает LLM
+    # Enrollment helper
     # ------------------------------------------------------------------
+
+    def ensure_enrollment(self) -> bool:
+        try:
+            return self.enrollment().apply_to(self.speaker_id())
+        except Exception:
+            logger.exception("Failed to apply enrollment profile")
+            return False
+
+    # ------------------------------------------------------------------
+    # Sessions / memory policy
+    # ------------------------------------------------------------------
+
     @contextlib.contextmanager
     def llm_session(self):
-        """
-        Перед входом выгружает ASR из RAM (если загружена).
-        После выхода — оставляет LLM загруженным (для UI-диалогов) либо
-        выгружает, если config.llm.auto_unload_after=True.
-        """
-        if self._asr is not None:
-            logger.info("Unloading ASR before LLM session")
-            self._asr.unload()
+        self.unload_asr()
+        gc.collect()
+
         try:
             yield self.llm()
         finally:
-            if self._config.llm.auto_unload_after:
+            auto_unload = False
+
+            try:
+                auto_unload = bool(self._config.llm.auto_unload_after)
+            except Exception:
+                pass
+
+            if auto_unload:
                 logger.info("Auto-unloading LLM after session")
-                self.llm().unload()
+                self.unload_llm()
 
     @contextlib.contextmanager
     def asr_session(self):
-        """Перед входом выгружает LLM из RAM."""
-        if self._llm is not None:
-            logger.info("Unloading LLM before ASR session")
-            self._llm.unload()
+        self.unload_llm()
+        gc.collect()
+
         try:
             yield self.asr()
         finally:
             logger.debug("ASR session ended")
 
     # ------------------------------------------------------------------
-    # Полная очистка
+    # Unload
     # ------------------------------------------------------------------
+
+    def _safe_unload(self, service: Any) -> None:
+        if service is None:
+            return
+
+        unload = getattr(service, "unload", None)
+
+        if callable(unload):
+            try:
+                unload()
+            except Exception as exc:
+                logger.warning("Unload failed: %s", exc)
+
+    def unload_asr(self) -> None:
+        if self._asr is not None:
+            logger.info("Unloading ASR")
+            self._safe_unload(self._asr)
+            self._asr = None
+
+    def unload_vad(self) -> None:
+        if self._vad is not None:
+            self._safe_unload(self._vad)
+            self._vad = None
+
+    def unload_speaker_id(self) -> None:
+        if self._speaker_id is not None:
+            self._safe_unload(self._speaker_id)
+            self._speaker_id = None
+
+    def unload_llm(self) -> None:
+        if self._llm is not None:
+            self._safe_unload(self._llm)
+            self._llm = None
+            gc.collect()
+
     def unload_all(self) -> None:
         logger.info("Unloading all models")
-        for svc in (
-            self._vad,
-            self._speaker_id,
-            self._asr,
-            self._llm,
-        ):
-            if svc is not None:
-                try:
-                    svc.unload()
-                except Exception as e:
-                    logger.warning("Unload failed: %s", e)
+        self.unload_vad()
+        self.unload_speaker_id()
+        self.unload_asr()
+        self.unload_llm()
+        gc.collect()
+
+    # ------------------------------------------------------------------
+    # Diagnostics
+    # ------------------------------------------------------------------
 
     def stats(self) -> dict:
+        model_path = None
+
+        try:
+            model_path = str(self._config.llm.model_path)
+        except Exception:
+            pass
+
         return {
             "vad_loaded": self._vad is not None,
             "speaker_id_loaded": self._speaker_id is not None,
             "asr_loaded": self._asr is not None,
             "llm_loaded": self._llm is not None,
-            "llm_model": (
-                str(self._config.llm.model_path) if self._llm else None
-            ),
+            "llm_model": model_path if self._llm else None,
         }

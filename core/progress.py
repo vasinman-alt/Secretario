@@ -1,44 +1,72 @@
-# core/progress.py
-"""Абстракция прогресса. В UI будет Qt-реализация, в тестах — заглушка."""
+"""Прогресс и отмена для конвейера."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+import threading
 from typing import Callable, Optional
 
 
-@dataclass
-class ProgressState:
-    stage: str
-    value: float  # 0.0 .. 1.0
-    message: str = ""
+class CancelToken:
+    """Потокобезопасный флаг отмены."""
+
+    def __init__(self):
+        self._event = threading.Event()
+
+    def cancel(self) -> None:
+        self._event.set()
+
+    def is_cancelled(self) -> bool:
+        return self._event.is_set()
+
+    def reset(self) -> None:
+        self._event.clear()
 
 
 class ProgressReporter:
-    """Базовый класс. UI наследуется и эмитит сигналы."""
+    """Сообщает прогресс конвейера и проверяет отмену."""
 
-    def stage(self, name: str, value: float, message: str = "") -> None:
-        self.on_update(ProgressState(stage=name, value=value, message=message))
+    def __init__(self, cancel_token: Optional[CancelToken] = None):
+        self._cancel_token = cancel_token or CancelToken()
+        self._stage_callback: Optional[Callable] = None
+        self._log_callback: Optional[Callable] = None
 
-    def on_update(self, state: ProgressState) -> None:
-        raise NotImplementedError
+    @property
+    def cancel_token(self) -> CancelToken:
+        return self._cancel_token
+
+    def set_callbacks(self, stage_cb=None, log_cb=None) -> None:
+        self._stage_callback = stage_cb
+        self._log_callback = log_cb
+
+    def stage(self, stage: str, value: float, message: str = "") -> None:
+        if self._stage_callback:
+            self._stage_callback(stage, value, message)
 
     def log(self, message: str) -> None:
-        """Неструктурированное сообщение (например, имя файла)."""
-        self.on_update(ProgressState(stage="log", value=-1.0, message=message))
+        if self._log_callback:
+            self._log_callback(message)
+
+    def cancelled(self) -> bool:
+        return self._cancel_token.is_cancelled()
+
+    def is_cancelled(self) -> bool:
+        return self.cancelled()
+
+    def request_cancel(self) -> None:
+        self._cancel_token.cancel()
 
 
 class CallbackProgress(ProgressReporter):
-    """Прогресс через callback. Удобно для тестов и CLI."""
+    """Совместимость со старым интерфейсом: колбэки передаются в конструктор."""
 
-    def __init__(self, cb: Callable[[ProgressState], None]):
-        self._cb = cb
-
-    def on_update(self, state: ProgressState) -> None:
-        self._cb(state)
+    def __init__(self, stage_cb=None, log_cb=None, cancel_token=None):
+        super().__init__(cancel_token)
+        self.set_callbacks(stage_cb, log_cb)
 
 
-class NullProgress(ProgressReporter):
-    """Ничего не делает. Для batch-режима или тестов."""
+class ProgressState:
+    """Снимок текущего состояния прогресса (для UI)."""
 
-    def on_update(self, state: ProgressState) -> None:
-        pass
+    def __init__(self, stage: str = "", value: float = 0.0, message: str = ""):
+        self.stage = stage
+        self.value = value
+        self.message = message

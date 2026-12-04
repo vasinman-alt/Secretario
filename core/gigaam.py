@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import contextlib
 import logging
+import re
+import sys
 import tempfile
 import wave
 from dataclasses import dataclass
@@ -11,87 +14,28 @@ import numpy as np
 
 logger = logging.getLogger(__name__)
 
+_MODEL_ALIASES = {
+    "gigaam": "v3_e2e_rnnt",
+    "gigaam-e2e": "v3_e2e_rnnt",
+}
+
+_DEFAULT_MODEL = "v3_e2e_rnnt"
+
+# Регулярка для извлечения процента из строк tqdm
+_PERCENT_RE = re.compile(r"(\d+)%")
+
 
 class GigaAMError(RuntimeError):
-    """Base error for GigaAM ASR service."""
-
-
-@dataclass(frozen=True)
-class GigaAMWord:
-    text: str
-    start: float
-    end: float
-
-    def to_dict(self) -> Dict[str, Any]:
-        return {
-            "text": self.text,
-            "start": self.start,
-            "end": self.end,
-        }
-
-
-@dataclass(frozen=True)
-class GigaAMResult:
-    text: str
-    words: Tuple[GigaAMWord, ...] = ()
-    language: str = "ru"
-    duration_sec: float = 0.0
-    sample_rate: int = 16000
-    channels: int = 1
-    model: str = "gigaam"
-    backend: str = "gigaam"
-
-    def to_dict(self) -> Dict[str, Any]:
-        return {
-            "text": self.text,
-            "words": [word.to_dict() for word in self.words],
-            "language": self.language,
-            "duration_sec": self.duration_sec,
-            "sample_rate": self.sample_rate,
-            "channels": self.channels,
-            "model": self.model,
-            "backend": self.backend,
-        }
-
-    def keys(self) -> List[str]:
-        return [
-            "text",
-            "words",
-            "language",
-            "duration_sec",
-            "sample_rate",
-            "channels",
-            "model",
-            "backend",
-        ]
-
-    def get(self, key: str, default: Any = None) -> Any:
-        if key == "words":
-            return [word.to_dict() for word in self.words]
-
-        if hasattr(self, key):
-            return getattr(self, key)
-
-        return default
-
-    def __getitem__(self, key: str) -> Any:
-        if key == "words":
-            return [word.to_dict() for word in self.words]
-
-        if hasattr(self, key):
-            return getattr(self, key)
-
-        raise KeyError(key)
+    pass
 
 
 def _get(obj: Any, key: str, default: Any = None) -> Any:
     if obj is None:
         return default
-
     if isinstance(obj, dict):
         return obj.get(key, default)
-
-    return getattr(obj, key, default)
+    value = getattr(obj, key, default)
+    return default if value is None else value
 
 
 def _as_float(value: Any, default: float = 0.0) -> float:
@@ -101,15 +45,25 @@ def _as_float(value: Any, default: float = 0.0) -> float:
         return default
 
 
-def _prepare_audio(audio: Any, sample_rate: int = 16000) -> np.ndarray:
-    """
-    Convert input audio to mono float32 numpy array.
+def _log(progress: Any, message: str) -> None:
+    if progress is not None and hasattr(progress, "log"):
+        try:
+            progress.log(message)
+        except Exception:
+            logger.info(message)
+    else:
+        logger.info(message)
 
-    Accepted shapes:
-        (samples,)
-        (channels, samples)
-        (samples, channels)
-    """
+
+def _stage(progress: Any, stage: str, value: float, message: str = "") -> None:
+    if progress is not None and hasattr(progress, "stage"):
+        try:
+            progress.stage(stage, value, message)
+        except Exception:
+            pass
+
+
+def _prepare_audio(audio: Any, sample_rate: int = 16000) -> np.ndarray:
     if hasattr(audio, "cpu") and hasattr(audio, "numpy"):
         audio = audio.detach().cpu().numpy()
 
@@ -140,25 +94,64 @@ def _prepare_audio(audio: Any, sample_rate: int = 16000) -> np.ndarray:
             audio = audio.mean(axis=0)
 
     audio = np.nan_to_num(audio, nan=0.0, posinf=0.0, neginf=0.0)
-    audio = np.ascontiguousarray(audio, dtype=np.float32)
+    return np.ascontiguousarray(audio, dtype=np.float32)
 
-    return audio
+
+class _TqdmToProgress:
+    """Перенаправляет вывод tqdm (прогресс скачивания) в ProgressReporter."""
+
+    def __init__(self, progress: Any, stage_name: str = "download"):
+        self._progress = progress
+        self._stage_name = stage_name
+        self._original = sys.stderr
+
+    def write(self, text: str) -> None:
+        # Пишем в оригинальный stderr для логирования в консоли
+        if self._original is not None:
+            try:
+                self._original.write(text)
+            except Exception:
+                pass
+
+        if not text or self._progress is None:
+            return
+
+        # Парсим строки вида: 100%|████| 422M/422M [04:02<00:00, 1.82MiB/s]
+        for line in text.replace("\r", "\n").split("\n"):
+            line = line.strip()
+            if not line or "%" not in line or "|" not in line:
+                continue
+
+            match = _PERCENT_RE.search(line)
+            if match:
+                pct = int(match.group(1)) / 100.0
+                _stage(
+                    self._progress,
+                    self._stage_name,
+                    pct,
+                    f"Скачивание модели: {match.group(1)}%",
+                )
+
+    def flush(self) -> None:
+        if self._original is not None:
+            try:
+                self._original.flush()
+            except Exception:
+                pass
+
+    def isatty(self) -> bool:
+        return False
 
 
 def load_audio(
     path: Union[str, Path],
     sample_rate: int = 16000,
 ) -> Tuple[np.ndarray, int, int, float]:
-    """
-    Load audio file via PyAV.
-
-    Returns:
-        audio_f32, target_sample_rate, original_channels, duration_sec
-    """
+    """Загрузка аудио через PyAV: mp3/m4a/aac/amr/wav/ogg/flac."""
     try:
         import av
     except ImportError as exc:
-        raise GigaAMError("PyAV is required for audio decoding. Install: pip install av") from exc
+        raise GigaAMError("PyAV is required. Install: pip install av") from exc
 
     path = Path(path)
 
@@ -179,20 +172,14 @@ def load_audio(
         stream = audio_streams[0]
         original_channels = int(stream.channels or 1)
 
-        resampler = av.AudioResampler(
-            format="s16",
-            layout="mono",
-            rate=sample_rate,
-        )
+        resampler = av.AudioResampler(format="s16", layout="mono", rate=sample_rate)
 
         chunks: List[np.ndarray] = []
 
         def append_frame(frame) -> None:
             arr = frame.to_ndarray()
-
             if arr.size == 0:
                 return
-
             if arr.ndim == 2:
                 if arr.shape[0] <= 8:
                     arr = arr.mean(axis=0)
@@ -202,7 +189,6 @@ def load_audio(
                     arr = arr.mean(axis=0)
             else:
                 arr = arr.reshape(-1)
-
             chunks.append(arr.reshape(-1))
 
         for frame in container.decode(stream):
@@ -228,38 +214,80 @@ def load_audio(
 
         return audio_f32, sample_rate, original_channels, duration_sec
 
+    except GigaAMError:
+        raise
     except Exception as exc:
         raise GigaAMError(f"Failed to decode audio file: {path}") from exc
     finally:
         container.close()
 
 
-class GigaAMService:
-    """
-    GigaAM ASR service.
+@dataclass(frozen=True)
+class GigaAMWord:
+    text: str
+    start: float
+    end: float
 
-    Uses correct local tensor inference:
-    - no external ffmpeg for decoding;
-    - audio is decoded/resampled by PyAV;
-    - model receives torch tensor directly;
-    - old broken parameters like use_flash_attention are ignored.
-    """
+    def to_dict(self) -> Dict[str, Any]:
+        return {"text": self.text, "start": self.start, "end": self.end}
+
+
+@dataclass(frozen=True)
+class GigaAMResult:
+    text: str
+    words: Tuple[GigaAMWord, ...] = ()
+    language: str = "ru"
+    duration_sec: float = 0.0
+    sample_rate: int = 16000
+    channels: int = 1
+    model: str = ""
+    backend: str = "gigaam"
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "text": self.text,
+            "words": [w.to_dict() for w in self.words],
+            "language": self.language,
+            "duration_sec": self.duration_sec,
+            "sample_rate": self.sample_rate,
+            "channels": self.channels,
+            "model": self.model,
+            "backend": self.backend,
+        }
+
+    def keys(self) -> List[str]:
+        return list(self.to_dict().keys())
+
+    def get(self, key: str, default: Any = None) -> Any:
+        if key == "words":
+            return [w.to_dict() for w in self.words]
+        return getattr(self, key, default)
+
+    def __getitem__(self, key: str) -> Any:
+        if key == "words":
+            return [w.to_dict() for w in self.words]
+        if hasattr(self, key):
+            return getattr(self, key)
+        raise KeyError(key)
+
+
+class GigaAMService:
+    """GigaAM ASR: тензорная инференсия, декодирование PyAV, отмена."""
 
     def __init__(self, config: Any = None):
         asr_cfg = _get(config, "asr", None)
         audio_cfg = _get(config, "audio", None)
         paths_cfg = _get(config, "paths", None)
 
-        self.model_name = str(_get(asr_cfg, "model", "gigaam") or "gigaam")
+        raw_name = str(_get(asr_cfg, "model", _DEFAULT_MODEL) or _DEFAULT_MODEL)
+        self.model_name = _MODEL_ALIASES.get(raw_name, raw_name)
+
         self.device = str(_get(asr_cfg, "device", "cpu") or "cpu")
 
         models_dir = Path(_get(paths_cfg, "models_dir", "models") or "models")
         download_root = _get(asr_cfg, "download_root", None)
 
-        if download_root:
-            self.download_root = Path(download_root)
-        else:
-            self.download_root = models_dir / "asr"
+        self.download_root = Path(download_root) if download_root else models_dir / "asr"
 
         self.fp16_encoder = bool(_get(asr_cfg, "fp16_encoder", False))
         self.use_flash = bool(_get(asr_cfg, "use_flash", False))
@@ -267,17 +295,35 @@ class GigaAMService:
         self.language = str(_get(asr_cfg, "language", "ru") or "ru")
 
         self._model = None
+        self._load_error: Optional[str] = None
+
+    # ------------------------------------------------------------------
+    # Model
+    # ------------------------------------------------------------------
 
     def _ensure_model(self):
         if self._model is not None:
             return self._model
 
+        if self._load_error is not None:
+            raise GigaAMError(
+                f"GigaAM model '{self.model_name}' failed to load earlier: "
+                f"{self._load_error}"
+            )
+
         try:
             import gigaam
         except ImportError as exc:
+            self._load_error = str(exc)
             raise GigaAMError("gigaam package is not installed") from exc
 
         self.download_root.mkdir(parents=True, exist_ok=True)
+
+        logger.info(
+            "Loading GigaAM model '%s' (first run downloads checkpoint to %s)",
+            self.model_name,
+            self.download_root,
+        )
 
         kwargs = {
             "fp16_encoder": self.fp16_encoder,
@@ -287,14 +333,53 @@ class GigaAMService:
         }
 
         try:
-            model = gigaam.load_model(self.model_name, **kwargs)
-        except TypeError:
-            kwargs.pop("use_flash", None)
-            kwargs.pop("fp16_encoder", None)
-            model = gigaam.load_model(self.model_name, **kwargs)
+            try:
+                model = gigaam.load_model(self.model_name, **kwargs)
+            except TypeError:
+                kwargs.pop("use_flash", None)
+                kwargs.pop("fp16_encoder", None)
+                model = gigaam.load_model(self.model_name, **kwargs)
+        except Exception as exc:
+            self._load_error = str(exc)
+            raise GigaAMError(
+                f"Cannot load GigaAM model '{self.model_name}': {exc}"
+            ) from exc
 
         self._model = model
+        logger.info("GigaAM model '%s' loaded", self.model_name)
         return model
+
+    def warmup(self, progress: Any = None) -> None:
+        """Загружает модель, показывая прогресс скачивания в строке состояния."""
+        if self._model is not None:
+            return
+
+        _log(progress, "Загрузка модели распознавания речи...")
+        _stage(progress, "download", 0.0, "Загрузка модели распознавания...")
+
+        if progress is not None:
+            redirect = _TqdmToProgress(progress, "download")
+
+            try:
+                with contextlib.redirect_stderr(redirect):
+                    self._ensure_model()
+            except GigaAMError:
+                raise
+            except Exception as exc:
+                raise GigaAMError(f"ASR model unavailable: {exc}") from exc
+        else:
+            self._ensure_model()
+
+        _log(progress, "Модель распознавания речи готова")
+
+    def unload(self) -> None:
+        self._model = None
+        self._load_error = None
+        logger.info("GigaAM unloaded")
+
+    # ------------------------------------------------------------------
+    # Public API
+    # ------------------------------------------------------------------
 
     def transcribe(
         self,
@@ -303,8 +388,7 @@ class GigaAMService:
     ) -> GigaAMResult:
         if isinstance(source, (str, Path)):
             audio, sample_rate, channels, duration_sec = load_audio(
-                source,
-                sample_rate=self.sample_rate,
+                source, sample_rate=self.sample_rate
             )
         else:
             audio = _prepare_audio(source, sample_rate=self.sample_rate)
@@ -315,7 +399,6 @@ class GigaAMService:
         if audio.size == 0:
             return GigaAMResult(
                 text="",
-                words=(),
                 language=language or self.language,
                 duration_sec=duration_sec,
                 sample_rate=sample_rate,
@@ -332,9 +415,7 @@ class GigaAMService:
         )
 
     def transcribe_path(
-        self,
-        path: Union[str, Path],
-        language: Optional[str] = None,
+        self, path: Union[str, Path], language: Optional[str] = None
     ) -> GigaAMResult:
         return self.transcribe(path, language=language)
 
@@ -345,18 +426,23 @@ class GigaAMService:
         sample_rate: Optional[int] = None,
         duration_sec: Optional[float] = None,
     ) -> GigaAMResult:
-        audio = _prepare_audio(audio, sample_rate=sample_rate or self.sample_rate)
+        sr = sample_rate or self.sample_rate
+        audio = _prepare_audio(audio, sample_rate=sr)
 
         if duration_sec is None:
-            duration_sec = float(len(audio)) / float(sample_rate or self.sample_rate)
+            duration_sec = float(len(audio)) / float(sr) if sr else 0.0
 
         return self._transcribe_array(
             audio,
             language=language or self.language,
             duration_sec=duration_sec,
-            sample_rate=sample_rate or self.sample_rate,
+            sample_rate=sr,
             channels=1,
         )
+
+    # ------------------------------------------------------------------
+    # Inference
+    # ------------------------------------------------------------------
 
     def _transcribe_array(
         self,
@@ -378,7 +464,6 @@ class GigaAMService:
         if audio.size == 0:
             return GigaAMResult(
                 text="",
-                words=(),
                 language=language,
                 duration_sec=duration_sec,
                 sample_rate=sample_rate,
@@ -390,9 +475,7 @@ class GigaAMService:
             if not hasattr(model, "forward") or not hasattr(model, "_decode"):
                 raise GigaAMError("GigaAM model does not expose forward/_decode")
 
-            wav = torch.from_numpy(audio).float().unsqueeze(0)
-            wav = wav.to(self.device)
-
+            wav = torch.from_numpy(audio).float().unsqueeze(0).to(self.device)
             lengths = torch.tensor([wav.shape[-1]], dtype=torch.long, device=wav.device)
 
             with torch.inference_mode():
@@ -405,8 +488,12 @@ class GigaAMService:
 
             text, words_raw = self._parse_decoded(decoded)
 
+        except GigaAMError:
+            raise
         except Exception as exc:
-            logger.warning("GigaAM forward/_decode failed, trying public transcribe API: %s", exc)
+            logger.warning(
+                "GigaAM forward/_decode failed, trying public transcribe API: %s", exc
+            )
 
             try:
                 text, words_raw = self._transcribe_with_public_api(model, audio)
@@ -426,15 +513,8 @@ class GigaAMService:
         )
 
     def _transcribe_with_public_api(
-        self,
-        model: Any,
-        audio: np.ndarray,
+        self, model: Any, audio: np.ndarray
     ) -> Tuple[str, Iterable[Any]]:
-        """
-        Fallback for models that do not expose forward/_decode.
-
-        Writes temporary WAV locally, without external ffmpeg.
-        """
         if not hasattr(model, "transcribe"):
             raise GigaAMError("GigaAM model has neither forward/_decode nor transcribe")
 
@@ -455,7 +535,6 @@ class GigaAMService:
 
             output = model.transcribe(str(tmp_path))
             return self._parse_public_output(output)
-
         finally:
             if tmp_path is not None:
                 try:
@@ -463,43 +542,35 @@ class GigaAMService:
                 except Exception:
                     pass
 
+    # ------------------------------------------------------------------
+    # Output parsing
+    # ------------------------------------------------------------------
+
     def _parse_public_output(self, output: Any) -> Tuple[str, Iterable[Any]]:
         if output is None:
             return "", []
-
         if isinstance(output, str):
             return output.strip(), []
-
         if isinstance(output, dict):
             return str(output.get("text", "")), output.get("words", [])
-
         if isinstance(output, (list, tuple)) and output:
             first = output[0]
-
             if isinstance(first, dict):
                 return str(first.get("text", "")), first.get("words", [])
-
             if isinstance(first, (list, tuple)) and first:
-                text = str(first[0])
-                words = first[1] if len(first) > 1 else []
-                return text, words
-
+                return str(first[0]), first[1] if len(first) > 1 else []
         return str(output), []
 
     def _parse_decoded(self, decoded: Any) -> Tuple[str, Iterable[Any]]:
         if decoded is None:
             return "", []
-
         if isinstance(decoded, str):
             return decoded, []
-
         if isinstance(decoded, dict):
             return str(decoded.get("text", "")), decoded.get("words", [])
-
         if isinstance(decoded, (list, tuple)):
             if len(decoded) == 2 and isinstance(decoded[0], str):
                 return decoded[0], decoded[1]
-
             if len(decoded) == 0:
                 return "", []
 
@@ -507,18 +578,13 @@ class GigaAMService:
 
             if isinstance(first, dict):
                 return str(first.get("text", "")), first.get("words", [])
-
             if isinstance(first, (list, tuple)):
                 if len(first) == 0:
                     return "", []
-
                 if len(first) == 1:
                     return str(first[0]), []
-
                 return str(first[0]), first[1]
-
             return str(first), []
-
         return str(decoded), []
 
     def _parse_words(self, words_raw: Any) -> List[GigaAMWord]:
@@ -535,22 +601,18 @@ class GigaAMService:
                     end = _as_float(word.get("end", start))
                 else:
                     text = getattr(word, "text", None)
-
                     if text is None:
                         text = getattr(word, "word", None)
-
-                    if text is None and isinstance(word, (list, tuple)) and len(word) > 0:
+                    if text is None and isinstance(word, (list, tuple)) and word:
                         text = word[0]
 
                     text = str(text or "").strip()
 
                     start = getattr(word, "start", None)
-
                     if start is None and isinstance(word, (list, tuple)) and len(word) > 1:
                         start = word[1]
 
                     end = getattr(word, "end", None)
-
                     if end is None and isinstance(word, (list, tuple)) and len(word) > 2:
                         end = word[2]
 
@@ -560,13 +622,7 @@ class GigaAMService:
                 if end < start:
                     end = start
 
-                result.append(
-                    GigaAMWord(
-                        text=text,
-                        start=start,
-                        end=end,
-                    )
-                )
+                result.append(GigaAMWord(text=text, start=start, end=end))
             except Exception:
                 logger.exception("Failed to parse GigaAM word: %r", word)
 
@@ -578,8 +634,7 @@ def transcribe_audio(
     config: Any = None,
     language: Optional[str] = None,
 ) -> GigaAMResult:
-    service = GigaAMService(config)
-    return service.transcribe(source, language=language)
+    return GigaAMService(config).transcribe(source, language=language)
 
 
 def transcribe(
